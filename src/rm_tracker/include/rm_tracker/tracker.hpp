@@ -81,6 +81,7 @@ struct RenderSnapshot {
     std::tuple<double, double, bool> gimbal_control;
     double ekf_yaw_vel;
     double yaw_rate_deg;
+    double yaw_accel_deg;
     double ff_raw_deg;
     double bullet_speed;
     bool radius_railed;
@@ -151,6 +152,14 @@ public:
     double yaw_rate_deadzone_deg_s_ = 0.0;
     double yaw_rate_deadzone_ramp_deg_s_ = 0.0;
 
+    // yaw 前馈角加速度：对 yaw_rate_lpf_ 差分，单位 deg/s^2。
+    bool yaw_accel_enable_ = false;
+    double yaw_accel_sign_ = 1.0;
+    double yaw_accel_lpf_hz_ = 10.0;
+    double yaw_accel_max_deg_s2_ = 5000.0;
+    double yaw_accel_deadzone_deg_s2_ = 0.0;
+    double yaw_accel_deadzone_ramp_deg_s2_ = 0.0;
+
     double bullet_speed = 28.0;
     double k_v2 = 0.019;
     double min_spinning_vel_ = 5.0;
@@ -217,6 +226,10 @@ private:
     // yaw 前馈输出链路：解析视线角速度 -> LPF -> 斜率限幅
     double yaw_rate_deg_ = 0.0;
     double yaw_rate_lpf_ = 0.0;
+    // Yaw 前馈角加速度：对 yaw_rate_lpf_ 差分后再 LPF + 限幅
+    double yaw_accel_deg_ = 0.0;
+    double yaw_accel_lpf_ = 0.0;
+    double prev_yaw_rate_lpf_ = 0.0;
     double ff_raw_deg_ = 0.0;        // 死区前的原始前馈，仅用于 HUD
     double v_yaw_blend_ = 1.0;       // 1=跟板(叠加 v_yaw)，0=瞄正前
     double ff_hold_clock_ = 0.0;     // reset 后保持 0 的剩余时间

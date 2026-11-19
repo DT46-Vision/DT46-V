@@ -176,6 +176,9 @@ void Tracker::reset_plate(const Armor& armor) {
     ekf_reject_streak_ = 0;
     yaw_rate_deg_ = 0.0;   // 清理前馈速度（让前馈速度为0）
     yaw_rate_lpf_ = 0.0;   // 清理低通滤波i的缓存
+    yaw_accel_deg_ = 0.0;  // 清理前馈角加速度
+    yaw_accel_lpf_ = 0.0;
+    prev_yaw_rate_lpf_ = 0.0;
     v_yaw_blend_ = 1.0;    // 正常模式还是反小陀螺（1：正常；0：反小陀螺）
     ff_hold_clock_ = 0.0;  // 用来强制前馈静默 100ms 的计时器
     ekf_reset_this_frame_ = false;  // ekf是否重置的标志位
@@ -1090,8 +1093,8 @@ Tracker::track(RmTF& tf, const std::vector<Armor>& raw_armors, const Eigen::Vect
     debug_yaw_armors_cache_ = raw_armors;
 
     std::vector<std::pair<std::string, std::string>> logs;
-    // 映射：[yaw_deg, pitch_deg, can_fire_flag, yaw_rate_deg]
-    std::vector<double> gimbal_control = {0.0, 0.0, 0.0, 0.0};
+    // 映射：[yaw_deg, pitch_deg, can_fire_flag, yaw_rate_deg, yaw_accel_deg_s2]
+    std::vector<double> gimbal_control = {0.0, 0.0, 0.0, 0.0, 0.0};
     ff_raw_deg_ = 0.0;  // 提前清掉，早退分支不会把上一帧的 HUD 值留着
 
     // 1. 判断并调度基础状态机
@@ -1104,6 +1107,9 @@ Tracker::track(RmTF& tf, const std::vector<Armor>& raw_armors, const Eigen::Vect
         }
         yaw_rate_deg_ = 0.0;
         yaw_rate_lpf_ = 0.0;
+        yaw_accel_deg_ = 0.0;
+        yaw_accel_lpf_ = 0.0;
+        prev_yaw_rate_lpf_ = 0.0;
         v_yaw_blend_ = 1.0;
         return {gimbal_control, logs};
     } else {
@@ -1116,6 +1122,9 @@ Tracker::track(RmTF& tf, const std::vector<Armor>& raw_armors, const Eigen::Vect
         tracked_id = -1;
         yaw_rate_deg_ = 0.0;
         yaw_rate_lpf_ = 0.0;
+        yaw_accel_deg_ = 0.0;
+        yaw_accel_lpf_ = 0.0;
+        prev_yaw_rate_lpf_ = 0.0;
         v_yaw_blend_ = 1.0;
         logs.emplace_back("state", "TRACKING/TEMP_LOST -> LOST (target lost)");
         return {gimbal_control, logs};
@@ -1128,6 +1137,9 @@ Tracker::track(RmTF& tf, const std::vector<Armor>& raw_armors, const Eigen::Vect
     if (!plate_inited_) {
         yaw_rate_deg_ = 0.0;
         yaw_rate_lpf_ = 0.0;
+        yaw_accel_deg_ = 0.0;
+        yaw_accel_lpf_ = 0.0;
+        prev_yaw_rate_lpf_ = 0.0;
         v_yaw_blend_ = 1.0;
         return {gimbal_control, logs};
     }
@@ -1199,6 +1211,9 @@ Tracker::track(RmTF& tf, const std::vector<Armor>& raw_armors, const Eigen::Vect
     if (!target_muzzle.has_value()) {
         yaw_rate_deg_ = 0.0;
         yaw_rate_lpf_ = 0.0;
+        yaw_accel_deg_ = 0.0;
+        yaw_accel_lpf_ = 0.0;
+        prev_yaw_rate_lpf_ = 0.0;
         v_yaw_blend_ = 1.0;
         return {gimbal_control, logs};
     }
@@ -1271,6 +1286,30 @@ Tracker::track(RmTF& tf, const std::vector<Armor>& raw_armors, const Eigen::Vect
     const double alpha = tau > 0.0 ? dt_ff / (tau + dt_ff) : 1.0;
     yaw_rate_lpf_ += alpha * (ff_raw - yaw_rate_lpf_);
 
+    // yaw 前馈角加速度：对已滤波的目标前馈角速度差分。
+    // 用 yaw_rate_lpf_ 而不是最终 yaw_rate_deg_，避免把输出斜率限幅当成真实加速度。
+    double accel_raw = 0.0;
+    const bool accel_state_ok =
+        yaw_accel_enable_ && yaw_rate_enable_ && ff_state_ok && isValid && plate_inited_;
+    if (accel_state_ok && ff_hold_clock_ <= 0.0) {
+        accel_raw = (yaw_rate_lpf_ - prev_yaw_rate_lpf_) / dt_ff * yaw_accel_sign_;
+    }
+    prev_yaw_rate_lpf_ = yaw_rate_lpf_;
+
+    accel_raw = apply_yaw_rate_deadzone(accel_raw, yaw_accel_deadzone_deg_s2_,
+                                        yaw_accel_deadzone_ramp_deg_s2_);
+    const double tau_accel = yaw_accel_lpf_hz_ > 1e-3
+                             ? 1.0 / (2.0 * M_PI * yaw_accel_lpf_hz_) : 0.0;
+    const double alpha_accel = tau_accel > 0.0 ? dt_ff / (tau_accel + dt_ff) : 1.0;
+    yaw_accel_lpf_ += alpha_accel * (accel_raw - yaw_accel_lpf_);
+    yaw_accel_deg_ = std::clamp(yaw_accel_lpf_,
+                                -yaw_accel_max_deg_s2_, yaw_accel_max_deg_s2_);
+
+    if (!yaw_accel_enable_ || !yaw_rate_enable_ || ff_hold_clock_ > 0.0) {
+        yaw_accel_deg_ = 0.0;
+        yaw_accel_lpf_ = 0.0;
+    }
+
     // 斜率限幅兜住换板、模式切换、重捕获等所有阶跃。
     const double max_step = yaw_rate_max_accel_deg_s2_ * dt_ff;
     yaw_rate_deg_ += std::clamp(yaw_rate_lpf_ - yaw_rate_deg_,
@@ -1297,6 +1336,7 @@ Tracker::track(RmTF& tf, const std::vector<Armor>& raw_armors, const Eigen::Vect
     gimbal_control[1] = std::get<1>(final_gimbal); // Pitch 角度
     gimbal_control[2] = std::get<2>(final_gimbal) ? 1.0 : 0.0;
     gimbal_control[3] = yaw_rate_deg_;             // Yaw 前馈角速度 (deg/s)
+    gimbal_control[4] = yaw_accel_deg_;            // Yaw 前馈角加速度 (deg/s^2)
 
     return {gimbal_control, logs};
 }
@@ -1329,6 +1369,7 @@ RenderSnapshot Tracker::get_render_snapshot() const {
     s.gimbal_control = gimbal_control_cache_;
     s.ekf_yaw_vel = target_state_(7);
     s.yaw_rate_deg = yaw_rate_deg_;
+    s.yaw_accel_deg = yaw_accel_deg_;
     s.ff_raw_deg = ff_raw_deg_;
     s.bullet_speed = bullet_speed;
     s.radius_railed = radius_railed_last_frame_;

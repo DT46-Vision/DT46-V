@@ -90,7 +90,15 @@ RmTrackerNode::RmTrackerNode(const rclcpp::NodeOptions& options)
     tracker_.yaw_rate_deadzone_deg_s_ = this->declare_parameter("yaw_rate_deadzone_deg_s", 0.0);
     tracker_.yaw_rate_deadzone_ramp_deg_s_ = this->declare_parameter("yaw_rate_deadzone_ramp_deg_s", 0.0);
 
-    // 2.12 重新构建弹道查找表 (基于加载的弹速和k_v2)
+    // 2.12 加载 yaw 前馈角加速度参数
+    tracker_.yaw_accel_enable_ = this->declare_parameter("yaw_accel_enable", false);
+    tracker_.yaw_accel_sign_ = this->declare_parameter("yaw_accel_sign", 1.0);
+    tracker_.yaw_accel_lpf_hz_ = this->declare_parameter("yaw_accel_lpf_hz", 10.0);
+    tracker_.yaw_accel_max_deg_s2_ = this->declare_parameter("yaw_accel_max_deg_s2", 5000.0);
+    tracker_.yaw_accel_deadzone_deg_s2_ = this->declare_parameter("yaw_accel_deadzone_deg_s2", 0.0);
+    tracker_.yaw_accel_deadzone_ramp_deg_s2_ = this->declare_parameter("yaw_accel_deadzone_ramp_deg_s2", 0.0);
+
+    // 2.13 重新构建弹道查找表 (基于加载的弹速和k_v2)
     tracker_.build_ballistic_lut();
 
     // 3. 初始化日志节流器和计时器
@@ -278,6 +286,7 @@ void RmTrackerNode::processing_worker() {
         // 2. 线程同步锁：开始调用核心预测状态机与滤波器
         std::tuple<double, double, bool> gimbal_cmd;
         double yaw_rate_cmd = 0.0;
+        double yaw_accel_cmd = 0.0;
         std::vector<std::pair<std::string, std::string>> tracker_logs;
         EkfDebugData ekf_debug;
         {
@@ -299,6 +308,7 @@ void RmTrackerNode::processing_worker() {
                 gimbal_cmd = std::make_tuple(0.0, 0.0, false);
             }
             yaw_rate_cmd = (cmd_vec.size() >= 4) ? cmd_vec[3] : 0.0;
+            yaw_accel_cmd = (cmd_vec.size() >= 5) ? cmd_vec[4] : 0.0;
 
             // 数据拷贝：提取非阻塞式渲染快照
             std::lock_guard<std::mutex> r_lock(render_lock_);
@@ -330,6 +340,7 @@ void RmTrackerNode::processing_worker() {
         // 显式规避 bool 隐式转换风险
         gb_msg.can_fire = static_cast<int>(can_fire);
         gb_msg.yaw_rate = static_cast<float>(yaw_rate_cmd);
+        gb_msg.yaw_accel = static_cast<float>(yaw_accel_cmd);
         pub_gimbal_control_->publish(gb_msg);
 
         // 4. 发布导航方所需的敌人中心数据 (相机安装系，与 TF 父帧 camera 一致)
@@ -528,8 +539,8 @@ void RmTrackerNode::processing_worker() {
                 ctr_r = render_snapshot_->target_state(8);
             }
             RCLCPP_INFO(this->get_logger(),
-                "[Tracker] FPS: %.1f | IMU offset: %.2f ms | spin: %d vyaw: %.2f | ctr: (%.2f, %.2f) r: %.3f | Gimbal - yaw: %.2f, pitch: %.2f, yaw_rate: %.2f, fire: %d",
-                current_fps, imu_offset_ms, spin_flag, vyaw, ctr_x, ctr_y, ctr_r, gb_msg.yaw, gb_msg.pitch, gb_msg.yaw_rate, gb_msg.can_fire);
+                "[Tracker] FPS: %.1f | IMU offset: %.2f ms | spin: %d vyaw: %.2f | ctr: (%.2f, %.2f) r: %.3f | Gimbal - yaw: %.2f, pitch: %.2f, yaw_rate: %.2f, yaw_accel: %.1f, fire: %d",
+                current_fps, imu_offset_ms, spin_flag, vyaw, ctr_x, ctr_y, ctr_r, gb_msg.yaw, gb_msg.pitch, gb_msg.yaw_rate, gb_msg.yaw_accel, gb_msg.can_fire);
         }
     }
 }
@@ -653,6 +664,18 @@ rcl_interfaces::msg::SetParametersResult RmTrackerNode::param_cb(const std::vect
             tracker_.yaw_rate_deadzone_deg_s_ = param.as_double();
         } else if (name == "yaw_rate_deadzone_ramp_deg_s") {
             tracker_.yaw_rate_deadzone_ramp_deg_s_ = param.as_double();
+        } else if (name == "yaw_accel_enable") {
+            tracker_.yaw_accel_enable_ = param.as_bool();
+        } else if (name == "yaw_accel_sign") {
+            tracker_.yaw_accel_sign_ = param.as_double();
+        } else if (name == "yaw_accel_lpf_hz") {
+            tracker_.yaw_accel_lpf_hz_ = param.as_double();
+        } else if (name == "yaw_accel_max_deg_s2") {
+            tracker_.yaw_accel_max_deg_s2_ = param.as_double();
+        } else if (name == "yaw_accel_deadzone_deg_s2") {
+            tracker_.yaw_accel_deadzone_deg_s2_ = param.as_double();
+        } else if (name == "yaw_accel_deadzone_ramp_deg_s2") {
+            tracker_.yaw_accel_deadzone_ramp_deg_s2_ = param.as_double();
         } else if (name == "debug_zero_yaw") {
             debug_zero_yaw_ = param.as_bool();
         }
@@ -759,6 +782,7 @@ void RmTrackerNode::draw_aiming_hud(cv::Mat& draw, const RenderSnapshot& snapsho
     double pitch_tol = snapshot.pitch_tolerance_deg;
     double ekf_yaw_vel = snapshot.ekf_yaw_vel;
     double yaw_rate = snapshot.yaw_rate_deg;
+    double yaw_accel = snapshot.yaw_accel_deg;
     double ff_raw = snapshot.ff_raw_deg;
 
     bool can_fire = std::get<2>(snapshot.gimbal_control);
@@ -799,6 +823,9 @@ void RmTrackerNode::draw_aiming_hud(cv::Mat& draw, const RenderSnapshot& snapsho
     put_text(row, buf, font_normal, cv::Scalar(255, 255, 255), thick_normal); row++;
 
     std::snprintf(buf, sizeof(buf), "YawRate: %6.2f deg/s", yaw_rate);
+    put_text(row, buf, font_normal, cv::Scalar(255, 255, 255), thick_normal); row++;
+
+    std::snprintf(buf, sizeof(buf), "YawAcc : %7.1f deg/s2", yaw_accel);
     put_text(row, buf, font_normal, cv::Scalar(255, 255, 255), thick_normal); row++;
 
     std::snprintf(buf, sizeof(buf), "FFRaw  : %6.2f deg/s", ff_raw);

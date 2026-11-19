@@ -72,6 +72,15 @@ rm_tracker:
     yaw_rate_deadzone_deg_s: 0.0
     yaw_rate_deadzone_ramp_deg_s: 0.0
 
+    # yaw 前馈角加速度：对 yaw_rate_lpf_ 差分 (deg/s^2)
+    yaw_accel_enable: false
+    yaw_accel_sign: 1.0
+    yaw_accel_lpf_hz: 10.0
+    yaw_accel_max_deg_s2: 5000.0
+    # 角加速度软死区：|ff|<=dz 输出 0，dz..dz+ramp 线性恢复；dz=0 关闭
+    yaw_accel_deadzone_deg_s2: 0.0
+    yaw_accel_deadzone_ramp_deg_s2: 0.0
+
     # 反小陀螺 — 时间累计 (秒), 帧率无关
     min_spinning_vel: 1.0          # 角速度门限 (rad/s)
     spin_enter_time: 0.3           # 进入小陀螺判定所需累计时间 (s)
