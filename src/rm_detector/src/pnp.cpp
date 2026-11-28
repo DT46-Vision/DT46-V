@@ -53,8 +53,12 @@ namespace DT46_VISION {
         const Armor& armor,
         int class_id,
         const cv::Mat& R_ext,
-        const cv::Mat& t_ext
+        const cv::Mat& t_ext,
+        std::array<float, 12>* corners
         ) {
+        if (corners) {
+            corners->fill(0.0f);
+        }
         // 提取四个灯条端点
         std::vector<cv::Point2f> imagePoints = {
             armor.light1_up,
@@ -135,6 +139,18 @@ namespace DT46_VISION {
         // -------------------------------------------------------------
 
         double yaw_deg = normalized_yaw * 180.0 / CV_PI;
+
+        if (corners) {
+            cv::Mat t_final = (cv::Mat_<double>(3, 1) << dx, dy, dz);
+            for (int i = 0; i < 4; ++i) {
+                cv::Mat p_obj = (cv::Mat_<double>(3, 1) <<
+                    objectPoints[i].x, objectPoints[i].y, objectPoints[i].z);
+                cv::Mat p_cam = R * p_obj + t_final;
+                (*corners)[i * 3 + 0] = static_cast<float>(p_cam.at<double>(0));
+                (*corners)[i * 3 + 1] = static_cast<float>(p_cam.at<double>(1));
+                (*corners)[i * 3 + 2] = static_cast<float>(p_cam.at<double>(2));
+            }
+        }
 
         return {dx, dy, dz, yaw_deg};
     }

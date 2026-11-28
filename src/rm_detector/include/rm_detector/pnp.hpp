@@ -6,6 +6,7 @@
 #include "rm_detector/detector.hpp"
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <cmath>
+#include <array>
 #include <vector>
 #include <opencv2/calib3d.hpp>
 
@@ -28,7 +29,8 @@ namespace DT46_VISION {
         const Armor& armor,
         int class_id,
         const cv::Mat& R_ext = cv::Mat(),
-        const cv::Mat& t_ext = cv::Mat()
+        const cv::Mat& t_ext = cv::Mat(),
+        std::array<float, 12>* corners = nullptr
         );
 
     private:

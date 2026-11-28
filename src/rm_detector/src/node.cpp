@@ -405,7 +405,8 @@ namespace DT46_VISION {
 
                             // 这里的 processArmorCorners 可能会耗时，需注意优化
                             auto [dx, dy, dz, yaw] = pnp_->processArmorCorners(
-                                front_packet.caminfo, use_geometric_center_, frame, armor, armor.armor_id);
+                                front_packet.caminfo, use_geometric_center_, frame, armor, armor.armor_id,
+                                cv::Mat(), cv::Mat(), &armor_info.corners);
 
                             armor_info.dx = dx; armor_info.dy = dy; armor_info.dz = dz;
                             armor_info.yaw = yaw;
@@ -459,7 +460,7 @@ namespace DT46_VISION {
 
                             auto [dx, dy, dz, yaw] = pnp_->processArmorCorners(
                                 rear_packet.caminfo, use_geometric_center_, frame, armor, armor.armor_id,
-                                R_ext, t_ext);
+                                R_ext, t_ext, &armor_info.corners);
 
                             armor_info.dx = dx; armor_info.dy = dy; armor_info.dz = dz;
                             armor_info.yaw = yaw;
