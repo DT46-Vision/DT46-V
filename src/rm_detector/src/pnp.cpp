@@ -45,7 +45,7 @@ namespace DT46_VISION {
         }
     }
 
-    // 处理装甲板灯点坐标并返回 (dx, dy, dz)
+    // 处理装甲板灯点坐标并返回 (dx, dy, dz, yaw)
     std::tuple<double, double, double, double> PNP::processArmorCorners(
         const sensor_msgs::msg::CameraInfo::SharedPtr& cam_info,
         bool use_geometric_center, // 是否用图像几何中心替代标定光心
@@ -55,6 +55,22 @@ namespace DT46_VISION {
         const cv::Mat& R_ext,
         const cv::Mat& t_ext
         ) {
+        const auto result = processArmorCornersEx(
+            cam_info, use_geometric_center, frame, armor, class_id, R_ext, t_ext);
+        return {result.dx, result.dy, result.dz, result.yaw_deg};
+    }
+
+    PnpResult PNP::processArmorCornersEx(
+        const sensor_msgs::msg::CameraInfo::SharedPtr& cam_info,
+        bool use_geometric_center,
+        const cv::Mat& frame,
+        const Armor& armor,
+        int class_id,
+        const cv::Mat& R_ext,
+        const cv::Mat& t_ext
+        ) {
+        PnpResult result;
+
         // 提取四个灯条端点
         std::vector<cv::Point2f> imagePoints = {
             armor.light1_up,
@@ -65,7 +81,7 @@ namespace DT46_VISION {
 
         if (imagePoints.size() != 4) {
             RCLCPP_ERROR(logger_, "装甲板灯点数量无效: %zu，预期为4", imagePoints.size());
-            return {0.0, 0.0, -1.0, 0.0};
+            return result;
         }
 
         // 获取相机参数
@@ -101,7 +117,7 @@ namespace DT46_VISION {
 
         if (!success) {
             RCLCPP_WARN(logger_, "solvePnP失败，无法估计位姿");
-            return {0.0, 0.0, -1.0, 0.0};
+            return result;
         }
 
         double dx = tvec.at<double>(0);
@@ -136,6 +152,16 @@ namespace DT46_VISION {
 
         double yaw_deg = normalized_yaw * 180.0 / CV_PI;
 
-        return {dx, dy, dz, yaw_deg};
+        result.ok = true;
+        result.dx = dx;
+        result.dy = dy;
+        result.dz = dz;
+        result.yaw_deg = yaw_deg;
+        result.tvec = cv::Vec3d(dx, dy, dz);
+        result.object_points = std::move(objectPoints);
+        result.image_points = std::move(imagePoints);
+        result.camera_matrix = cameraMatrix;
+        result.dist_coeffs = distCoeffs;
+        return result;
     }
 }

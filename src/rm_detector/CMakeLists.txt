@@ -15,11 +15,13 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
 find_package(ament_cmake_ros REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(rm_interfaces REQUIRED)
 find_package(ament_index_cpp REQUIRED)
+find_package(Eigen3 REQUIRED)
 
 # 添加可执行文件
 add_executable(rm_detector_node 
@@ -27,6 +29,7 @@ add_executable(rm_detector_node
   src/detector.cpp
   src/classifier.cpp
   src/pnp.cpp
+  src/yaw_refiner.cpp
 )
 
 # 指定头文件路径
@@ -40,11 +43,14 @@ ament_target_dependencies(rm_detector_node
   rclcpp
   sensor_msgs
   std_msgs
+  geometry_msgs
   OpenCV
   cv_bridge
   rm_interfaces
   ament_index_cpp
 )
+
+target_link_libraries(rm_detector_node Eigen3::Eigen)
 
 # 安装目标
 install(TARGETS rm_detector_node

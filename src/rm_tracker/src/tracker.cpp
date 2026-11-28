@@ -146,7 +146,7 @@ void Tracker::init_ekf(const Armor& armor) {
     target_state_ = init_x;
     dz_ = 0.0;
 }
-void Tracker::reset_plate(const Armor& armor) {
+void Tracker::reset_refine_skip_ids(const Armor& armor) {
     plate_.setZero();
     plate_(0) = armor.pos(0);
     plate_(2) = armor.pos(1);

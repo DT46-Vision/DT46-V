@@ -2,13 +2,17 @@
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/image_encodings.hpp>
+#include <geometry_msgs/msg/vector3_stamped.hpp>
 #include <cv_bridge/cv_bridge.h>
 #include <opencv2/opencv.hpp>
 #include <std_msgs/msg/header.hpp>
+#include <Eigen/Dense>
 #include <mutex>
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <deque>
 #include <optional>
 #include <string>
 #include <filesystem>
@@ -17,6 +21,7 @@
 
 #include "rm_detector/detector.hpp"
 #include "rm_detector/pnp.hpp"
+#include "rm_detector/yaw_refiner.hpp"
 #include "rm_detector/classifier.hpp"
 #include "rm_interfaces/msg/armor_info.hpp"
 #include "rm_interfaces/msg/armors_msg.hpp"
@@ -73,6 +78,18 @@ namespace DT46_VISION {
             this->declare_parameter<std::vector<double>>("rear_ext_xyz_mm", {0.0, 0.0, 0.0});    // 后相机相对前相机的平移
             this->declare_parameter<std::vector<double>>("rear_ext_rpy_deg", {0.0, 180.0, 0.0}); // 后相机相对前相机的旋转
 
+            // ---- 单帧 yaw 精修（阶段一：只精修前相机）----
+            this->declare_parameter<bool>("enable_yaw_refine", true);
+            this->declare_parameter<std::string>("imu_rpy_topic", "/imu/rpy");
+            this->declare_parameter<int>("imu_timeout_ms", 50);
+            this->declare_parameter<std::vector<double>>("rotation_rpy_deg", {0.0, 0.0, -180.0}); // 须与 tracker 一致
+            this->declare_parameter<std::vector<double>>("cam_fix_rpy_deg", {-90.0, 0.0, -90.0}); // 对应 RmTF 的 cam_fix
+            this->declare_parameter<double>("armor_pitch_deg", 15.0);
+            this->declare_parameter<double>("search_range_deg", 140.0);
+            this->declare_parameter<double>("search_step_deg", 1.0);
+            this->declare_parameter<double>("refine_max_reproj_px", 30.0);
+            this->declare_parameter<bool>("refine_debug", false);
+
             // ---------------- 参数读取 ----------------
             std::string cls_model_file   = get_required_param<std::string>("cls_model_file");
 
@@ -115,6 +132,14 @@ namespace DT46_VISION {
                 get_required_param<std::vector<double>>("rear_ext_xyz_mm"),
                 get_required_param<std::vector<double>>("rear_ext_rpy_deg"));
 
+            // ---- yaw 精修参数（只精修前相机）----
+            refine_enable_.store(get_required_param<bool>("enable_yaw_refine"));
+            refine_debug_.store(get_required_param<bool>("refine_debug"));
+            imu_timeout_ms_.store(get_required_param<int>("imu_timeout_ms"));
+            imu_rpy_topic_ = get_required_param<std::string>("imu_rpy_topic");
+            yaw_refiner_ = std::make_shared<YawRefiner>();
+            rebuild_refine_params_();
+
             // ---------------- Detector 初始化 ----------------
             detector_ = std::make_shared<ArmorDetector>(detect_color_, display_mode_, binary_val_, params);
             pnp_      = std::make_shared<PNP>(this->get_logger());
@@ -139,6 +164,10 @@ namespace DT46_VISION {
             sub_rear_camera_info_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
                 rear_camera_info_topic_, sensor_qos, std::bind(&ArmorDetectorNode::rear_camera_info_callback, this, std::placeholders::_1));
 
+            // IMU：供前相机单帧 yaw 精修做重力对齐（时间戳按图像 stamp 近邻匹配）
+            sub_imu_rpy_ = this->create_subscription<geometry_msgs::msg::Vector3Stamped>(
+                imu_rpy_topic_, sensor_qos, std::bind(&ArmorDetectorNode::imu_rpy_callback, this, std::placeholders::_1));
+
             // 【修改点】将装甲板坐标的发布策略改为 SensorDataQoS，消除底层的缓冲队列延迟
             publisher_armors_     = this->create_publisher<rm_interfaces::msg::ArmorsMsg>("/detector/armors_info", sensor_qos);
             
@@ -149,6 +178,7 @@ namespace DT46_VISION {
             publisher_bin_img_    = this->create_publisher<sensor_msgs::msg::Image>("/detector/bin_img", sensor_qos);
             publisher_armor_img_  = this->create_publisher<sensor_msgs::msg::Image>("/detector/img_armor", sensor_qos);
             publisher_armor_processed_img_  = this->create_publisher<sensor_msgs::msg::Image>("/detector/img_armor_processed", sensor_qos);
+            publisher_refined_img_ = this->create_publisher<sensor_msgs::msg::Image>("/detector/refined", sensor_qos);
 
             // 工作线程detect_color_
             running_.store(true);
@@ -199,6 +229,7 @@ namespace DT46_VISION {
             cv_bridge::CvImageConstPtr frame;
             sensor_msgs::msg::CameraInfo::SharedPtr caminfo;
             std::chrono::steady_clock::time_point arrival{};
+            rclcpp::Time stamp;   // 图像曝光时间戳，供精修选 IMU（不用于发布）
         };
 
         // ---------------- 图像回调 (生产者) ----------------
@@ -218,6 +249,7 @@ namespace DT46_VISION {
                 std::lock_guard<std::mutex> lock(frame_mtx_);
                 front_.frame = cv_ptr;
                 front_.arrival = std::chrono::steady_clock::now();
+                front_.stamp = rclcpp::Time(msg->header.stamp);
             }
 
             // [核心修改] 发出信号，唤醒正在 wait 的处理线程
@@ -240,6 +272,7 @@ namespace DT46_VISION {
                 std::lock_guard<std::mutex> lock(frame_mtx_);
                 rear_.frame = cv_ptr;
                 rear_.arrival = std::chrono::steady_clock::now();
+                rear_.stamp = rclcpp::Time(msg->header.stamp);
             }
 
             new_frame_cv_.notify_one();
@@ -276,6 +309,52 @@ namespace DT46_VISION {
             std::lock_guard<std::mutex> lock(ext_mtx_);
             R_ext_ = Rz * Ry * Rx;
             t_ext_ = (cv::Mat_<double>(3,1) << xyz_mm[0], xyz_mm[1], xyz_mm[2]);
+        }
+
+        // ---------------- yaw 精修工具 ----------------
+        // 从 ROS 参数重建精修参数（外参/搜索范围等可动态调）
+        void rebuild_refine_params_() {
+            RefineParams p;
+            p.enable = refine_enable_.load();
+
+            std::vector<double> rotation_rpy, cam_fix;
+            this->get_parameter("rotation_rpy_deg", rotation_rpy);
+            this->get_parameter("cam_fix_rpy_deg", cam_fix);
+            if (rotation_rpy.size() == 3) {
+                p.rotation_rpy_deg = Eigen::Vector3d(rotation_rpy[0], rotation_rpy[1], rotation_rpy[2]);
+            }
+            if (cam_fix.size() == 3) {
+                p.cam_fix_rpy_deg = Eigen::Vector3d(cam_fix[0], cam_fix[1], cam_fix[2]);
+            }
+            p.armor_pitch_deg = get_required_param<double>("armor_pitch_deg");
+            p.search_range_deg = get_required_param<double>("search_range_deg");
+            p.search_step_deg = get_required_param<double>("search_step_deg");
+            p.max_reproj_error_px = get_required_param<double>("refine_max_reproj_px");
+
+            std::lock_guard<std::mutex> lock(refine_mtx_);
+            yaw_refiner_->setParams(p);
+        }
+
+        void imu_rpy_callback(const geometry_msgs::msg::Vector3Stamped::SharedPtr msg) {
+            std::lock_guard<std::mutex> lock(imu_mtx_);
+            imu_buffer_.push_back({rclcpp::Time(msg->header.stamp),
+                                   Eigen::Vector3d(msg->vector.x, msg->vector.y, msg->vector.z)});
+            while (imu_buffer_.size() > IMU_BUFFER_MAX) imu_buffer_.pop_front();
+        }
+
+        // 取离图像时间戳最近的 IMU 样本；超时返回 false
+        bool nearest_imu(const rclcpp::Time& stamp, Eigen::Vector3d& rpy_deg) {
+            std::lock_guard<std::mutex> lock(imu_mtx_);
+            if (imu_buffer_.empty()) return false;
+            auto best = imu_buffer_.begin();
+            int64_t best_dt = std::llabs((best->stamp - stamp).nanoseconds());
+            for (auto it = imu_buffer_.begin(); it != imu_buffer_.end(); ++it) {
+                const int64_t dt = std::llabs((it->stamp - stamp).nanoseconds());
+                if (dt < best_dt) { best_dt = dt; best = it; }
+            }
+            if (best_dt > static_cast<int64_t>(imu_timeout_ms_.load()) * 1000000LL) return false;
+            rpy_deg = best->rpy;
+            return true;
         }
 
         // 前帧超过 front_max_gap_ms 无新图视为断流(<=0=永不启用后帧直连)
@@ -399,18 +478,65 @@ namespace DT46_VISION {
                         had_detection_in_period = true;
                         last_detected_armors.clear();
 
+                        const bool want_refine = refine_enable_.load();
+                        cv::Mat refine_overlay;
+                        if (refine_debug_.load() && display_mode_) refine_overlay = frame.clone();
+
                         for (const auto& armor : armors) {
                             rm_interfaces::msg::ArmorInfo armor_info;
                             armor_info.armor_id = armor.armor_id;
 
-                            // 这里的 processArmorCorners 可能会耗时，需注意优化
-                            auto [dx, dy, dz, yaw] = pnp_->processArmorCorners(
+                            // 同时拿 PnP 中间量，供单帧 yaw 精修（只精修前相机）
+                            const PnpResult pnp_res = pnp_->processArmorCornersEx(
                                 front_packet.caminfo, use_geometric_center_, frame, armor, armor.armor_id);
 
-                            armor_info.dx = dx; armor_info.dy = dy; armor_info.dz = dz;
-                            armor_info.yaw = yaw;
+                            armor_info.dx = pnp_res.dx;
+                            armor_info.dy = pnp_res.dy;
+                            armor_info.dz = pnp_res.dz;
+                            armor_info.yaw = pnp_res.yaw_deg;
+                            armor_info.yaw_raw = pnp_res.yaw_deg;
+                            armor_info.yaw_refined = pnp_res.yaw_deg;   // 精修失败时回退到原值
+                            armor_info.reproj_error = 0.0f;
+                            armor_info.refine_valid = false;
+
+                            if (want_refine && pnp_res.ok) {
+                                Eigen::Vector3d imu_rpy;
+                                if (nearest_imu(front_packet.stamp, imu_rpy)) {
+                                    RefineResult rr;
+                                    {
+                                        std::lock_guard<std::mutex> lock(refine_mtx_);
+                                        rr = yaw_refiner_->refine(
+                                            pnp_res.object_points, pnp_res.image_points,
+                                            pnp_res.camera_matrix, pnp_res.dist_coeffs,
+                                            pnp_res.tvec, imu_rpy);
+                                    }
+                                    armor_info.yaw_refined = static_cast<float>(rr.yaw_refined_deg);
+                                    armor_info.reproj_error = static_cast<float>(rr.reproj_error);
+                                    armor_info.refine_valid = rr.valid;
+
+                                    if (!refine_overlay.empty() && rr.valid) {
+                                        for (const auto& p : rr.reprojected_points)
+                                            cv::circle(refine_overlay,
+                                                       cv::Point(cvRound(p.x), cvRound(p.y)),
+                                                       3, cv::Scalar(0, 255, 0), -1);
+                                    }
+                                }
+                            }
+
+                            if (!refine_overlay.empty()) {
+                                for (const auto& p : pnp_res.image_points)
+                                    cv::circle(refine_overlay,
+                                               cv::Point(cvRound(p.x), cvRound(p.y)),
+                                               3, cv::Scalar(0, 0, 255), -1);
+                            }
+
                             last_detected_armors.push_back(armor_info);
                             armors_msg.armors.push_back(armor_info);
+                        }
+
+                        if (!refine_overlay.empty()) {
+                            publisher_refined_img_->publish(
+                                *cv_bridge::CvImage(std_msgs::msg::Header(), "bgr8", refine_overlay).toImageMsg());
                         }
                     } else {
                         // 优先级: 前相机无目标 → 用后相机兜底
@@ -463,6 +589,10 @@ namespace DT46_VISION {
 
                             armor_info.dx = dx; armor_info.dy = dy; armor_info.dz = dz;
                             armor_info.yaw = yaw;
+                            armor_info.yaw_raw = yaw;
+                            armor_info.yaw_refined = yaw;   // 后相机不精修
+                            armor_info.reproj_error = 0.0f;
+                            armor_info.refine_valid = false;
                             last_detected_armors.push_back(armor_info);
                             armors_msg.armors.push_back(armor_info);
                         }
@@ -517,6 +647,7 @@ namespace DT46_VISION {
 
             std::optional<std::string> new_model_file;
             bool ext_dirty = false;
+            bool refine_dirty = false;
 
             for (const auto& param : parameters) {
                 const auto& name = param.get_name();
@@ -543,6 +674,12 @@ namespace DT46_VISION {
                 } else if (name == "rear_max_age_ms") { rear_max_age_ms_.store(param.as_int());
                 } else if (name == "front_max_gap_ms") { front_max_gap_ms_.store(param.as_int());
                 } else if (name == "rear_ext_xyz_mm" || name == "rear_ext_rpy_deg") { ext_dirty = true;
+                } else if (name == "enable_yaw_refine") { refine_enable_.store(param.as_bool()); refine_dirty = true;
+                } else if (name == "refine_debug") { refine_debug_.store(param.as_bool());
+                } else if (name == "imu_timeout_ms") { imu_timeout_ms_.store(param.as_int());
+                } else if (name == "rotation_rpy_deg" || name == "cam_fix_rpy_deg" ||
+                           name == "armor_pitch_deg" || name == "search_range_deg" ||
+                           name == "search_step_deg" || name == "refine_max_reproj_px") { refine_dirty = true;
                 }
             }
 
@@ -552,6 +689,10 @@ namespace DT46_VISION {
                 this->get_parameter("rear_ext_xyz_mm", xyz);
                 this->get_parameter("rear_ext_rpy_deg", rpy);
                 update_rear_extrinsic_(xyz, rpy);
+            }
+
+            if (refine_dirty) {
+                rebuild_refine_params_();
             }
 
             if (new_model_file) {
@@ -571,6 +712,7 @@ namespace DT46_VISION {
         rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr   sub_camera_info_;
         rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr        sub_rear_image_;
         rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr   sub_rear_camera_info_;
+        rclcpp::Subscription<geometry_msgs::msg::Vector3Stamped>::SharedPtr sub_imu_rpy_;
         rclcpp::Publisher<rm_interfaces::msg::ArmorsMsg>::SharedPtr     publisher_armors_;
         rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr           publisher_result_img_;
         rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr           publisher_result_img_rear_;
@@ -578,11 +720,13 @@ namespace DT46_VISION {
         rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr           publisher_armor_processed_img_;
         rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr           publisher_bin_img_;
         rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr           publisher_crop_img_;
+        rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr           publisher_refined_img_;
         rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr callback_handle_;
 
         // ---- 模块实例
         std::shared_ptr<ArmorDetector> detector_;
         std::shared_ptr<PNP>           pnp_;
+        std::shared_ptr<YawRefiner>    yaw_refiner_;
         std::shared_ptr<NumberClassifier> classifier_;
 
         // ---- 参数缓存
@@ -603,6 +747,20 @@ namespace DT46_VISION {
         std::mutex ext_mtx_;   // 保护外参矩阵(参数回调线程重建 vs 工作线程读取)
         cv::Mat R_ext_;
         cv::Mat t_ext_;
+
+        // ---- yaw 精修参数与 IMU 缓冲 ----
+        static constexpr std::size_t IMU_BUFFER_MAX = 200;
+        struct ImuSample {
+            rclcpp::Time stamp;
+            Eigen::Vector3d rpy;   // [roll, pitch, yaw] 原始角度(度)
+        };
+        std::atomic<bool> refine_enable_{true};
+        std::atomic<bool> refine_debug_{false};
+        std::atomic<int>  imu_timeout_ms_{50};
+        std::string imu_rpy_topic_;
+        std::mutex imu_mtx_;
+        std::deque<ImuSample> imu_buffer_;
+        std::mutex refine_mtx_;   // 保护精修参数（参数回调重建 vs 工作线程读取）
 
         // ---- 缓存与线程 ----
         std::mutex frame_mtx_;

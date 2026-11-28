@@ -27,3 +27,15 @@ rm_detector:
     # ---- 其他参数 ----
     use_geometric_center: true
     print_period_ms: 1000
+
+    # ---- 单帧 yaw 精修（只精修前相机）----
+    enable_yaw_refine: true
+    imu_rpy_topic: '/imu/rpy'
+    imu_timeout_ms: 50
+    rotation_rpy_deg: [0.0, 0.0, -180.0]   # 须与 rm_tracker 的 rotation_rpy 一致
+    cam_fix_rpy_deg: [-90.0, 0.0, -90.0]   # 对应 RmTF 的 cam_fix
+    armor_pitch_deg: 15.0                   # 统一按普通板 15°
+    search_range_deg: 140.0                 # 以云台 yaw 为中心 ±70°
+    search_step_deg: 1.0
+    refine_max_reproj_px: 30.0
+    refine_debug: false                     # 发布 /detector/refined 调试图
